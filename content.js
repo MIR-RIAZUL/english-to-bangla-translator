@@ -8,6 +8,9 @@
  */
 
 (() => {
+  if (window.__ebtContentScriptLoaded) return;
+  window.__ebtContentScriptLoaded = true;
+
   // Global state for enabling/disabling translation
   let isEnabled = true;
   let activeTooltipHost = null;
@@ -271,8 +274,9 @@
   }
 
   /**
-   * Validates that text contains English characters and at least 40% are English letters.
-   * Rejects empty or non-English selections silently.
+   * Validates that text contains English letters and is predominantly English
+   * (allows numbers, punctuation, URLs, and whitespace without false rejection).
+   * Rejects empty, pure-numeric, or non-English selections silently.
    * @param {string} text
    * @returns {boolean}
    */
@@ -280,14 +284,70 @@
     if (!text || typeof text !== 'string') return false;
     const trimmed = text.trim();
     if (trimmed.length === 0) return false;
-    const letters = trimmed.match(/[a-zA-Z]/g);
-    if (!letters || letters.length === 0) return false;
-    return (letters.length / trimmed.length) >= 0.4;
+    const englishLetters = trimmed.match(/[a-zA-Z]/g);
+    if (!englishLetters || englishLetters.length === 0) return false;
+
+    // Check share of English letters among all Unicode letters (so numbers/spaces don't break valid English)
+    try {
+      const allLetters = trimmed.match(/\p{L}/gu);
+      if (allLetters && allLetters.length > 0) {
+        return (englishLetters.length / allLetters.length) >= 0.5;
+      }
+    } catch (e) {
+      // Fallback if Unicode property escapes are unavailable
+    }
+    return true;
+  }
+
+  /**
+   * Resolves the deepest caret range/position at (x, y), drilling into open Shadow DOMs if present.
+   * @param {number} x
+   * @param {number} y
+   * @returns {{ textNode: Text, offset: number } | null}
+   */
+  function getCaretTextNodeAtPoint(x, y) {
+    let root = document;
+    let depth = 0;
+    const maxDepth = 6;
+
+    while (root && depth < maxDepth) {
+      depth++;
+      let node = null;
+      let offset = 0;
+
+      if (typeof root.caretRangeFromPoint === 'function') {
+        const range = root.caretRangeFromPoint(x, y);
+        if (range && range.startContainer) {
+          node = range.startContainer;
+          offset = range.startOffset;
+        }
+      } else if (typeof root.caretPositionFromPoint === 'function') {
+        const pos = root.caretPositionFromPoint(x, y);
+        if (pos && pos.offsetNode) {
+          node = pos.offsetNode;
+          offset = pos.offset;
+        }
+      }
+
+      if (node && node.nodeType === Node.TEXT_NODE) {
+        return { textNode: node, offset };
+      }
+
+      // Check if an element at (x, y) hosts an open shadowRoot
+      const elem = typeof root.elementFromPoint === 'function' ? root.elementFromPoint(x, y) : null;
+      if (elem && elem.shadowRoot && elem.shadowRoot !== root) {
+        root = elem.shadowRoot;
+        continue;
+      }
+      break;
+    }
+
+    return null;
   }
 
   /**
    * Extracts the word, bounding client rectangle, and text Range under a given viewport point.
-   * Uses document.caretRangeFromPoint with fallback to document.caretPositionFromPoint.
+   * Uses document.caretRangeFromPoint with fallback to document.caretPositionFromPoint and Shadow DOM traversal.
    * @param {number} x - Client X coordinate.
    * @param {number} y - Client Y coordinate.
    * @returns {{ word: string, rect: DOMRect, range: Range } | null}
@@ -297,18 +357,10 @@
     let offset = 0;
 
     try {
-      if (document.caretRangeFromPoint) {
-        const range = document.caretRangeFromPoint(x, y);
-        if (range && range.startContainer && range.startContainer.nodeType === Node.TEXT_NODE) {
-          textNode = range.startContainer;
-          offset = range.startOffset;
-        }
-      } else if (document.caretPositionFromPoint) {
-        const pos = document.caretPositionFromPoint(x, y);
-        if (pos && pos.offsetNode && pos.offsetNode.nodeType === Node.TEXT_NODE) {
-          textNode = pos.offsetNode;
-          offset = pos.offset;
-        }
+      const caret = getCaretTextNodeAtPoint(x, y);
+      if (caret) {
+        textNode = caret.textNode;
+        offset = caret.offset;
       }
 
       if (!textNode || !textNode.textContent) return null;
@@ -788,7 +840,18 @@
 
     if (isIgnoredElement(event.target)) return;
 
-    triggerSelectionTranslation();
+    if (!triggerSelectionTranslation()) {
+      // Fallback for user-select:none elements, links, or Shadow DOM hosts where window.getSelection() is empty
+      const found = getWordAtPoint(event.clientX, event.clientY);
+      if (found && isValidEnglishText(found.word)) {
+        hideFloatingButton();
+        cancelHoverTimer();
+        removeTooltip();
+        scrollStartY = window.pageYOffset || document.documentElement.scrollTop || 0;
+        scrollStartX = window.pageXOffset || document.documentElement.scrollLeft || 0;
+        renderShadowTooltip(found.word, found.rect, found.range);
+      }
+    }
   }
 
   /**

@@ -919,6 +919,86 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 });
 
 /**
+ * Sends a message to a tab and resolves to true if a content script handled it, false otherwise.
+ * @param {number} tabId
+ * @param {Object} payload
+ * @returns {Promise<boolean>}
+ */
+function sendTabMessageSafe(tabId, payload) {
+  return new Promise((resolve) => {
+    try {
+      chrome.tabs.sendMessage(tabId, payload, (response) => {
+        if (chrome.runtime.lastError) {
+          resolve(false);
+          return;
+        }
+        resolve(true);
+      });
+    } catch (e) {
+      resolve(false);
+    }
+  });
+}
+
+/**
+ * Opens the extension popup (or a standalone popup window fallback)
+ * preloaded with text to translate — used for PDFs and restricted pages
+ * where content scripts cannot run.
+ * @param {string} [selectionText='']
+ * @returns {Promise<void>}
+ */
+async function openPopupWithText(selectionText = '') {
+  const clean = typeof selectionText === 'string' ? selectionText.trim() : '';
+  if (clean) {
+    await chrome.storage.local.set({
+      pendingPopupTranslation: {
+        text: clean,
+        timestamp: Date.now()
+      }
+    });
+  }
+
+  try {
+    if (chrome.action && typeof chrome.action.openPopup === 'function') {
+      await chrome.action.openPopup();
+      return;
+    }
+  } catch (err) {
+    console.debug('chrome.action.openPopup unavailable/blocked, using popup window fallback:', err.message);
+  }
+
+  // Fallback for older Chrome/Edge or when openPopup() cannot run
+  await chrome.windows.create({
+    url: chrome.runtime.getURL('popup.html'),
+    type: 'popup',
+    width: 440,
+    height: 560,
+    focused: true
+  });
+}
+
+/**
+ * Attempts to inject content scripts into a regular web tab that doesn't have them yet
+ * (e.g., tabs opened before extension install/reload).
+ * @param {number} tabId
+ * @returns {Promise<boolean>}
+ */
+async function tryInjectContentScripts(tabId) {
+  if (!chrome.scripting || typeof chrome.scripting.executeScript !== 'function') {
+    return false;
+  }
+  try {
+    await chrome.scripting.executeScript({
+      target: { tabId, allFrames: true },
+      files: ['tts.js', 'content.js']
+    });
+    return true;
+  } catch (err) {
+    return false;
+  }
+}
+
+/**
  * Handles extension keyboard shortcuts configured in manifest.json.
  */
 chrome.commands.onCommand.addListener(async (command) => {
@@ -926,11 +1006,16 @@ chrome.commands.onCommand.addListener(async (command) => {
     if (command === 'translate-selection') {
       const [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true });
       if (activeTab && activeTab.id) {
-        chrome.tabs.sendMessage(activeTab.id, { action: 'TRANSLATE_SELECTION' }, () => {
-          if (chrome.runtime.lastError) {
-            console.debug('Active tab does not support TRANSLATE_SELECTION:', chrome.runtime.lastError.message);
+        let delivered = await sendTabMessageSafe(activeTab.id, { action: 'TRANSLATE_SELECTION' });
+        if (!delivered) {
+          const injected = await tryInjectContentScripts(activeTab.id);
+          if (injected) {
+            delivered = await sendTabMessageSafe(activeTab.id, { action: 'TRANSLATE_SELECTION' });
           }
-        });
+        }
+        if (!delivered) {
+          await openPopupWithText('');
+        }
       }
     } else if (command === 'toggle-extension') {
       const { enabled = true } = await chrome.storage.local.get('enabled');
@@ -944,22 +1029,26 @@ chrome.commands.onCommand.addListener(async (command) => {
 
 /**
  * Handles context menu clicks ("Translate to Bangla").
+ * Works on normal webpages, iframes, AND Chrome/Edge PDF viewer & restricted pages
+ * by falling back to the extension popup when content scripts cannot run.
  */
 chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   if (info.menuItemId === 'translate-to-bangla' && tab && tab.id) {
     try {
-      chrome.tabs.sendMessage(
-        tab.id,
-        {
-          action: 'TRANSLATE_SELECTION',
-          text: info.selectionText || ''
-        },
-        () => {
-          if (chrome.runtime.lastError) {
-            console.debug('Context menu message delivery note:', chrome.runtime.lastError.message);
-          }
+      const text = typeof info.selectionText === 'string' ? info.selectionText.trim() : '';
+      const payload = { action: 'TRANSLATE_SELECTION', text };
+
+      let delivered = await sendTabMessageSafe(tab.id, payload);
+      if (!delivered) {
+        const injected = await tryInjectContentScripts(tab.id);
+        if (injected) {
+          delivered = await sendTabMessageSafe(tab.id, payload);
         }
-      );
+      }
+
+      if (!delivered) {
+        await openPopupWithText(text);
+      }
     } catch (err) {
       console.error('Error handling context menu translation:', err);
     }

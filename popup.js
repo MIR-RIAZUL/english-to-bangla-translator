@@ -565,4 +565,24 @@ document.addEventListener('DOMContentLoaded', async () => {
       .replace(/"/g, '&quot;')
       .replace(/'/g, '&#039;');
   }
+
+  // -------------------------------------------------------------
+  // 5. Auto-translate pending selection (from PDFs / restricted tabs)
+  // -------------------------------------------------------------
+  try {
+    const { pendingPopupTranslation } = await chrome.storage.local.get('pendingPopupTranslation');
+    if (
+      pendingPopupTranslation &&
+      typeof pendingPopupTranslation.text === 'string' &&
+      pendingPopupTranslation.text.trim() &&
+      Date.now() - (pendingPopupTranslation.timestamp || 0) < 30000
+    ) {
+      await chrome.storage.local.remove('pendingPopupTranslation');
+      quickInput.value = pendingPopupTranslation.text.trim().slice(0, MAX_INPUT_CHARS);
+      updateInputControls();
+      executeQuickTranslate();
+    }
+  } catch (err) {
+    console.warn('Failed to process pending popup translation:', err);
+  }
 });

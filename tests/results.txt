@@ -22,8 +22,8 @@
 
 --- Suite 3: Chunking & Boundary Splitting ---
   [PASS] 3.1: 4000-char multi-sentence text splits into multiple chunks (3 chunks)
-  [PASS] 3.2: No chunk exceeds GTX 1500 char limit (max: 1498)
-  [PASS] 3.3: No chunk exceeds MyMemory 450 char limit (max: 424)
+  [PASS] 3.2: No chunk exceeds GTX 1500 char limit (max: 1467)
+  [PASS] 3.3: No chunk exceeds MyMemory 450 char limit (max: 446)
   [PASS] 3.4: Joined chunks equal original text after reconstruction
   [PASS] 3.5: One huge sentence (>1500 chars) is split so no chunk exceeds 1500 limit
   [PASS] 3.6: One huge sentence (>450 chars) is split so no chunk exceeds 450 limit
